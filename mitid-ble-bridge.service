@@ -1,0 +1,16 @@
+[Unit]
+Description=MitID chip: Bluetooth to virtual USB security key bridge
+After=bluetooth.service
+Wants=bluetooth.service
+
+[Service]
+ExecStart=/usr/local/sbin/mitid-ble-bridge
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

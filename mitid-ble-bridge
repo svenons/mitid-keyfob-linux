@@ -1,0 +1,288 @@
+#!/usr/bin/python3
+"""Make a Bluetooth FIDO key (the MitID chip) look like a USB security key.
+
+Browsers on Linux only talk to USB keys (CTAPHID over hidraw). This creates a
+virtual USB key with /dev/uhid and relays each request to the paired chip over
+Bluetooth LE (CTAP BLE framing). Runs as root (uhid). It uses the paired
+device that offers the FIDO service; set FIDO_BLE_ADDR if there is more than one.
+Usage:
+  mitid-ble-bridge            run the bridge
+  mitid-ble-bridge --ble-test ask the chip for its U2F version over Bluetooth (no root)
+  mitid-ble-bridge --selftest check the framing code
+"""
+import os, struct, sys, time
+import dbus, dbus.mainloop.glib
+from gi.repository import GLib
+
+FIDO_SERVICE = '0000fffd-0000-1000-8000-00805f9b34fb'
+CP, STATUS, CPLEN, REVBITS = ('f1d0fff%d-deaa-ecee-b42f-c9ba7ed623bb' % i for i in (1, 2, 3, 4))
+
+# FIDO HID report descriptor: usage page 0xF1D0, 64-byte input and output reports
+RDESC = bytes.fromhex('06d0f1 0901 a101 0920 1500 26ff00 7508 9540 8102 0921 1500 26ff00 7508 9540 9102 c0'.replace(' ', ''))
+EV_SIZE = 4376  # sizeof(struct uhid_event)
+UHID_DESTROY, UHID_OUTPUT, UHID_CREATE2, UHID_INPUT2 = 1, 6, 11, 12
+# CTAPHID (USB) and CTAP BLE commands
+H_PING, H_MSG, H_INIT, H_WINK, H_CBOR, H_CANCEL, H_KEEPALIVE, H_ERROR = 0x81, 0x83, 0x86, 0x88, 0x90, 0x91, 0xBB, 0xBF
+B_PING, B_KEEPALIVE, B_MSG, B_CANCEL, B_ERROR = 0x81, 0x82, 0x83, 0xBE, 0xBF
+ERR_INVALID_CMD, ERR_CHANNEL_BUSY, ERR_OTHER = 0x01, 0x06, 0x7F
+PENDING_TIMEOUT = 30  # seconds the chip gets to answer one request
+
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+def fragment(data, first, cont):
+    """Split data into a first chunk of `first` bytes and then `cont`-byte chunks."""
+    out, data = [data[:first]], data[first:]
+    while data:
+        out.append(data[:cont]); data = data[cont:]
+    return out
+
+
+def find_chip(objects):
+    """BlueZ path of the paired FIDO device (FIDO_BLE_ADDR picks one if several)."""
+    want = os.environ.get('FIDO_BLE_ADDR', '').upper()
+    found = [str(p) for p, ifs in objects.items()
+             if (d := ifs.get('org.bluez.Device1')) and d.get('Paired') and FIDO_SERVICE in map(str, d.get('UUIDs', []))
+             and (not want or str(d['Address']).upper() == want)]
+    if len(found) != 1:
+        sys.exit('found %d paired Bluetooth FIDO devices%s; pair the chip with bluetoothctl first, '
+                 'or set FIDO_BLE_ADDR to pick one' % (len(found), ' (%s)' % ', '.join(found) if found else ''))
+    return found[0]
+
+
+class Ble:
+    """The chip over BlueZ. Connects on demand; frames go out via the control point."""
+
+    def __init__(self, bus, on_frame, on_disconnect=lambda: None):
+        self.bus, self.on_frame, self.on_disconnect, self.ready, self.frame_len = bus, on_frame, on_disconnect, False, 20
+        self.chars = {}
+        om = dbus.Interface(bus.get_object('org.bluez', '/'), 'org.freedesktop.DBus.ObjectManager')
+        objects = om.GetManagedObjects()
+        self.path = find_chip(objects)
+        for path, ifs in objects.items():
+            c = ifs.get('org.bluez.GattCharacteristic1')
+            if path.startswith(self.path + '/') and c and str(c['UUID']) in (CP, STATUS, CPLEN, REVBITS):
+                self.chars[str(c['UUID'])] = dbus.Interface(bus.get_object('org.bluez', path), 'org.bluez.GattCharacteristic1')
+        if len(self.chars) != 4:
+            sys.exit('%s has no FIDO GATT service; is it a Bluetooth security key?' % self.path)
+        self.dev = bus.get_object('org.bluez', self.path)
+        self.addr = str(objects[self.path]['org.bluez.Device1']['Address'])
+        bus.add_signal_receiver(self._changed, 'PropertiesChanged', 'org.freedesktop.DBus.Properties',
+                                'org.bluez', path_keyword='path')
+
+    def _changed(self, iface, props, _inv, path=None):
+        if path == self.path and props.get('Connected') is False:
+            log('chip disconnected'); self.ready = False
+            self.on_disconnect()
+        elif path == self.chars[STATUS].object_path and 'Value' in props:
+            self.on_frame(bytes(props['Value']))
+
+    def _prop(self, name):
+        return self.dev.Get('org.bluez.Device1', name, dbus_interface='org.freedesktop.DBus.Properties')
+
+    def connect(self):
+        if self.ready and self._prop('Connected'):
+            return
+        log('connecting to chip (press its button if it is asleep)')
+        deadline = time.monotonic() + 60
+        while True:  # a sleeping chip makes BlueZ give up quickly: keep trying for a minute
+            try:
+                self.dev.Connect(dbus_interface='org.bluez.Device1', timeout=30)
+                break
+            except dbus.DBusException:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(1)
+        for _ in range(100):
+            if self._prop('ServicesResolved'):
+                break
+            time.sleep(0.1)
+        self.frame_len = int.from_bytes(bytes(self.chars[CPLEN].ReadValue({})), 'big')
+        revs = bytes(self.chars[REVBITS].ReadValue({}))[0]
+        # 0x20 = FIDO2, 0x80 = U2F 1.2: pick FIDO2 when the chip has it
+        self.chars[REVBITS].WriteValue([dbus.Byte(0x20 if revs & 0x20 else 0x80)], {'type': 'request'})
+        try:
+            self.chars[STATUS].StartNotify()
+        except dbus.DBusException as e:
+            if 'InProgress' not in str(e) and 'NotPermitted' not in str(e):
+                raise
+        self.ready = True
+        log('chip ready: frame %d bytes, revisions 0x%02x' % (self.frame_len, revs))
+
+    def send(self, cmd, data):
+        self.connect()
+        L = self.frame_len
+        for seq, chunk in enumerate(fragment(data, L - 3, L - 1)):
+            frame = bytes([cmd, len(data) >> 8, len(data) & 0xFF]) + chunk if seq == 0 else bytes([(seq - 1) & 0x7F]) + chunk
+            self.chars[CP].WriteValue(dbus.Array(frame, signature='y'), {'type': 'request'})
+
+
+class Bridge:
+    def __init__(self, bus):
+        self.ble = Ble(bus, self.on_ble_frame, lambda: self.fail_pending('chip disconnected'))
+        self.fd = os.open('/dev/uhid', os.O_RDWR)
+        self.next_cid, self.rx, self.ble_rx, self.pending, self.req = 1, None, None, None, 0
+        self._uhid(struct.pack('<I128s64s64sHHIIII4096s', UHID_CREATE2, b'MitID chip (Bluetooth bridge)',
+                               b'mitid-ble-bridge', self.ble.addr.encode(), len(RDESC), 0x03, 0x1209, 0xF1D0, 1, 0, RDESC))
+        GLib.io_add_watch(self.fd, GLib.IO_IN, self.on_uhid)
+        log('virtual USB key created for chip', self.ble.addr)
+
+    def set_pending(self, p):
+        """Track the request the chip owes an answer to; it fails if none comes within 30 s."""
+        self.pending, self.ble_rx, self.req = p, None, self.req + 1
+        if p:
+            req = self.req
+            GLib.timeout_add_seconds(PENDING_TIMEOUT, lambda: self.req == req and self.fail_pending('no answer in 30 s') and False)
+
+    def fail_pending(self, why):
+        if self.pending:
+            log('request failed:', why)
+            self.hid_send(self.pending[0], H_ERROR, [ERR_OTHER])
+        self.set_pending(None)
+
+    def _uhid(self, ev):
+        os.write(self.fd, ev.ljust(EV_SIZE, b'\0'))
+
+    # ---- USB side (CTAPHID, 64-byte reports) ----
+    def hid_send(self, cid, cmd, data):
+        for seq, chunk in enumerate(fragment(bytes(data), 57, 59)):
+            hdr = cid + (bytes([cmd, len(data) >> 8, len(data) & 0xFF]) if seq == 0 else bytes([seq - 1]))
+            self._uhid(struct.pack('<IH', UHID_INPUT2, 64) + (hdr + chunk).ljust(64, b'\0'))
+
+    def on_uhid(self, fd, _cond):
+        ev = os.read(fd, EV_SIZE)
+        if struct.unpack_from('<I', ev)[0] == UHID_OUTPUT:
+            size = struct.unpack_from('<H', ev, 4 + 4096)[0]
+            self.on_report(ev[4:4 + size][-64:])  # drop the leading report-number byte
+        return True
+
+    def on_report(self, r):
+        cid, b = r[:4], r[4]
+        if b & 0x80:
+            n = r[5] << 8 | r[6]
+            self.rx = [cid, b, n, bytearray(r[7:7 + min(n, 57)]), 0]
+        elif self.rx and cid == self.rx[0] and b == self.rx[4]:
+            self.rx[4] += 1
+            self.rx[3] += r[5:5 + self.rx[2] - len(self.rx[3])]
+        else:
+            return
+        cid, cmd, n, data, _ = self.rx
+        if len(data) >= n:
+            self.rx = None
+            try:
+                self.dispatch(cid, cmd, bytes(data))
+            except Exception as e:  # never let an error escape: GLib would drop the uhid watch
+                log('error:', repr(e))
+                self.ble.ready = False
+                self.set_pending(None)
+                self.hid_send(cid, H_ERROR, [ERR_OTHER])
+
+    def dispatch(self, cid, cmd, data):
+        if cmd == H_INIT:
+            new = cid
+            if cid == b'\xff\xff\xff\xff':
+                new, self.next_cid = struct.pack('>I', self.next_cid), self.next_cid + 1
+            # capabilities 0: U2F only, because the chip offers only U2F 1.2 over Bluetooth (revisions 0x80)
+            self.hid_send(cid, H_INIT, data[:8] + new + bytes([2, 1, 0, 0, 0]))
+        elif cmd in (H_PING, H_WINK):
+            self.hid_send(cid, cmd, data if cmd == H_PING else b'')
+        elif cmd in (H_MSG, H_CBOR):
+            if self.pending:
+                return self.hid_send(cid, H_ERROR, [ERR_CHANNEL_BUSY])
+            self.set_pending((cid, cmd))
+            self.ble.send(B_MSG, data)
+        elif cmd == H_CANCEL:
+            if self.pending:
+                self.ble.send(B_CANCEL, b'')
+        else:
+            self.hid_send(cid, H_ERROR, [ERR_INVALID_CMD])
+
+    # ---- Bluetooth side (CTAP BLE frames) ----
+    def on_ble_frame(self, f):
+        msg = ble_collect(self, f)
+        if not msg or not self.pending:
+            return
+        cmd, data = msg
+        cid, hcmd = self.pending
+        if cmd == B_KEEPALIVE:
+            self.set_pending(self.pending)  # chip is still working: restart the 30 s clock
+            return self.hid_send(cid, H_KEEPALIVE, data[:1])
+        self.set_pending(None)
+        if cmd == B_MSG:
+            self.hid_send(cid, hcmd, data)
+        else:
+            self.hid_send(cid, H_ERROR, data[:1] or [ERR_OTHER])
+
+
+def ble_collect(st, f):
+    """Reassemble CTAP BLE frames; returns (cmd, payload) once a message is complete."""
+    if f[0] & 0x80:
+        st.ble_rx = [f[0], f[1] << 8 | f[2], bytearray(f[3:])]
+    elif getattr(st, 'ble_rx', None):
+        st.ble_rx[2] += f[1:]
+    else:
+        return None
+    cmd, n, data = st.ble_rx
+    if len(data) < n:
+        return None
+    st.ble_rx = None
+    return cmd, bytes(data[:n])
+
+
+def selftest():
+    st = type('S', (), {})()
+    assert ble_collect(st, bytes([B_MSG, 0, 5, 1, 2])) is None and ble_collect(st, bytes([0, 3, 4, 5])) == (B_MSG, bytes([1, 2, 3, 4, 5]))
+    data = bytes(range(256)) * 3
+    for first, cont in ((57, 59), (17, 19)):
+        parts = fragment(data, first, cont)
+        assert b''.join(parts) == data and len(parts[0]) == first and all(len(p) <= cont for p in parts[1:])
+    assert fragment(b'', 57, 59) == [b'']
+    dev = {'org.bluez.Device1': {'Paired': True, 'UUIDs': [FIDO_SERVICE], 'Address': 'AA:BB:CC:DD:EE:FF'}}
+    other = {'org.bluez.Device1': {'Paired': True, 'UUIDs': [], 'Address': '11:22:33:44:55:66'}}
+    assert find_chip({'/org/bluez/hci0/dev_AA': dev, '/org/bluez/hci0/dev_11': other}) == '/org/bluez/hci0/dev_AA'
+    assert len(RDESC) == 34 and RDESC[:3] == b'\x06\xd0\xf1'
+    b = Bridge.__new__(Bridge)
+    sent, b.next_cid, b.rx, b.ble_rx, b.pending, b.req = [], 1, None, None, None, 0
+    b.hid_send = lambda cid, cmd, data: sent.append((cmd, bytes(data)))
+    b.ble = type('B', (), {'send': lambda *a: None, 'ready': True})()
+    cid = b'\0\0\0\1'
+    b.dispatch(cid, H_MSG, b'x')                      # chip never answers ...
+    b.fail_pending('chip disconnected')               # ... then drops the link
+    b.dispatch(cid, H_MSG, b'y')
+    assert sent == [(H_ERROR, bytes([ERR_OTHER]))] and b.pending == (cid, H_MSG), sent
+    b.on_report(cid + bytes([H_MSG, 0, 1, 0]) + bytes(57))  # busy -> error, but must not raise
+    assert sent[-1] == (H_ERROR, bytes([ERR_CHANNEL_BUSY]))
+    print('selftest ok')
+
+
+def ble_test(bus):
+    """Send the U2F VERSION request over Bluetooth and print the reply."""
+    loop, st = GLib.MainLoop(), type('S', (), {})()
+
+    def on_frame(f):
+        msg = ble_collect(st, f)
+        if msg and msg[0] != B_KEEPALIVE:
+            st.reply = msg; loop.quit()
+
+    Ble(bus, on_frame).send(B_MSG, bytes.fromhex('00030000000000'))  # U2F_VERSION, extended length
+    GLib.timeout_add_seconds(30, loop.quit)
+    loop.run()
+    cmd, body = getattr(st, 'reply', (0, b''))
+    print('reply cmd 0x%02x, %d bytes: %s' % (cmd, len(body), body.hex()))
+    print('U2F over Bluetooth works' if cmd == B_MSG and body == b'U2F_V2\x90\x00' else 'no valid U2F reply')
+
+
+if __name__ == '__main__':
+    if '--selftest' in sys.argv:
+        sys.exit(selftest())
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SystemBus()
+    if '--ble-test' in sys.argv:
+        sys.exit(ble_test(bus))
+    bridge = Bridge(bus)
+    try:
+        GLib.MainLoop().run()
+    finally:
+        bridge._uhid(struct.pack('<I', UHID_DESTROY))
